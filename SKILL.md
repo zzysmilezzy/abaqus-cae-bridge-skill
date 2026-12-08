@@ -11,7 +11,7 @@ Use the live bridge for an already-open CAE model. For INP/log/ODB inspection or
 
 ## Core Rule
 
-Use the main-thread file bridge in `scripts/abaqus_cae_bridge.py`. Do not use a socket server or a background thread for CAE object access; Abaqus/CAE 2021 can hang or throw connection-reset errors when `mdb` or `session` objects are touched from a background thread.
+Use the local file bridge. The Plug-ins menu checks for requests on the GUI event loop and dispatches each command to the Abaqus kernel. Keep `mdb` and `session` operations in that kernel. A long individual CAE command can temporarily make the interface busy.
 
 ## Connection Workflow
 
@@ -21,19 +21,8 @@ Use the main-thread file bridge in `scripts/abaqus_cae_bridge.py`. Do not use a 
 Get-Process | Where-Object { $_.ProcessName -match 'ABQ|SMA|abaqus|cae' }
 ```
 
-2. Ask the user to run this script inside the already-open Abaqus/CAE GUI with `File > Run Script...`:
-
-```text
-<skill-dir>\scripts\abaqus_cae_bridge.py
-```
-
-3. Wait for the user to say it is running. The Abaqus message area should show:
-
-```text
-Codex Abaqus bridge watching: E:\Abaqus-Codex job\.abaqus_cae_bridge\inbox.json
-```
-
-4. Ping from Codex:
+2. In the intended CAE window, choose **Plug-ins > Codex Bridge > Start**. Use **Status** to see whether the bridge is listening in that window and which folder it owns. A CAE session opened before plugin installation loads the menu on its next launch.
+3. Ping from Codex:
 
 ```powershell
 python <skill-dir>\scripts\abaqus_bridge_send.py --ping
@@ -41,13 +30,15 @@ python <skill-dir>\scripts\abaqus_bridge_send.py --ping
 
 Expected output includes model and viewport names.
 
-5. For real operations, write a small Abaqus Python file in the workspace, then send it:
+4. For real operations, write a small Abaqus Python file in the workspace, then send it:
 
 ```powershell
 python <skill-dir>\scripts\abaqus_bridge_send.py --file path\to\task.py --timeout 60
 ```
 
 Prefer script files over inline command strings for multi-line code to avoid PowerShell newline escaping problems.
+
+If the menu is unavailable, use **File > Run Script...** with `<skill-dir>\scripts\abaqus_cae_bridge.py` as a blocking fallback. Both entry points use the same sender. The default folder is `E:\Abaqus-Codex job\.abaqus_cae_bridge`. To isolate separate CAE sessions, set `CODEX_ABAQUS_BRIDGE_DIR` before launching the intended CAE session and supply the same folder to the sender via `--bridge-dir`.
 
 ## Built-in Helper Commands
 
@@ -64,7 +55,7 @@ python <skill-dir>\scripts\abaqus_bridge_send.py --inspect-odb E:\temp\AbaqusRun
 python <skill-dir>\scripts\abaqus_bridge_send.py --capture-viewport E:\temp\AbaqusRun\viewport.png
 ```
 
-The submit helper now enables consistency checking and returns without waiting. Its success means submission, not completed analysis; monitor solver files separately. A sender timeout does not cancel a command or solver.
+The submit helper enables consistency checking and returns after submission. Verify completion separately. A sender timeout can leave the command queued or running. Check the request's outcome before sending the same operation again.
 
 Use `--get-model-info` before repair scripts when object names are uncertain. Use `--monitor-job-status <job>` before opening large solver files manually; it tails `.sta`/`.log` and extracts high-value diagnostics from `.msg`/`.dat`. Use `--inspect-odb` for fast metadata checks before deeper post-processing. Use `--capture-viewport` when the user needs a local image of the current CAE viewport.
 
@@ -142,7 +133,7 @@ When changing and testing, use new job names such as `original_model2_try1`, `or
 
 ## Stop Bridge
 
-When finished, stop the bridge politely:
+When finished, choose **Plug-ins > Codex Bridge > Stop** or send:
 
 ```powershell
 python <skill-dir>\scripts\abaqus_bridge_send.py --stop

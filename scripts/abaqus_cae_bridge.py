@@ -7,6 +7,7 @@ main CAE scripting thread.
 
 from __future__ import print_function
 
+import errno
 import json
 import os
 import re
@@ -21,27 +22,70 @@ except ImportError:
 
 
 DEFAULT_BRIDGE_DIR = r"E:\Abaqus-Codex job\.abaqus_cae_bridge"
-BRIDGE_DIR = os.environ.get("CODEX_ABAQUS_BRIDGE_DIR", DEFAULT_BRIDGE_DIR)
+BRIDGE_DIR = os.path.abspath(os.environ.get("CODEX_ABAQUS_BRIDGE_DIR", DEFAULT_BRIDGE_DIR))
 INBOX = os.path.join(BRIDGE_DIR, "inbox.json")
 OUTBOX = os.path.join(BRIDGE_DIR, "outbox.json")
+ACTIVE = os.path.join(BRIDGE_DIR, "active.json")
 STOP_FILE = os.path.join(BRIDGE_DIR, "stop.flag")
 POLL_SECONDS = 0.2
 
-_bridge_stop = False
-_bridge_namespace = globals()
+_bridge_namespace = {"__name__": "__main__"}
 
 
 def bridge_stop():
-    global _bridge_stop
-    _bridge_stop = True
+    with open(STOP_FILE, "ab"):
+        pass
+
+
+class BridgeLock(object):
+    """An OS-held lock that releases automatically if its process exits."""
+
+    def __init__(self, directory, name):
+        self.path = os.path.join(directory, name + ".lock")
+        self.handle = None
+
+    def acquire(self):
+        _ensure_dir(os.path.dirname(self.path))
+        handle = open(self.path, "a+b")
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (IOError, OSError) as exc:
+            handle.close()
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return False
+            raise
+        self.handle = handle
+        return True
+
+    def release(self):
+        self.handle.close()
+        self.handle = None
+
+
+def bridge_is_running(directory):
+    owner = BridgeLock(directory, "cae-owner")
+    if owner.acquire():
+        owner.release()
+        return False
+    return True
 
 
 def _ensure_dir(path):
     if not os.path.isdir(path):
-        os.makedirs(path)
+        try:
+            os.makedirs(path)
+        except OSError:
+            if not os.path.isdir(path):
+                raise
 
 
-def _atomic_write(path, text):
+def atomic_write(path, text):
     tmp_path = path + ".tmp"
     with open(tmp_path, "wb") as handle:
         handle.write(text.encode("utf-8"))
@@ -50,20 +94,45 @@ def _atomic_write(path, text):
     os.rename(tmp_path, path)
 
 
-def _read_request():
-    if not os.path.exists(INBOX):
-        return None
+def _read_active_request():
     try:
-        with open(INBOX, "rb") as handle:
-            raw = handle.read()
-        os.remove(INBOX)
-        return json.loads(raw.decode("utf-8"))
+        with open(ACTIVE, "rb") as handle:
+            request = json.loads(handle.read().decode("utf-8"))
+        return {"id": request["id"], "code": request["code"]}
     except Exception:
         return {
             "id": "unknown",
             "code": "",
             "_load_error": traceback.format_exc(),
         }
+
+
+def claim_request():
+    """Move an inbox request into the in-flight slot before dispatch."""
+    if os.path.exists(ACTIVE) or not os.path.exists(INBOX):
+        return None
+    os.rename(INBOX, ACTIVE)
+    return _read_active_request()
+
+
+def start_bridge():
+    sender = BridgeLock(BRIDGE_DIR, "sender")
+    if not sender.acquire():
+        raise RuntimeError("A Codex request is still waiting in %s" % BRIDGE_DIR)
+    try:
+        owner = BridgeLock(BRIDGE_DIR, "cae-owner")
+        if not owner.acquire():
+            raise RuntimeError("Another Abaqus bridge already owns %s" % BRIDGE_DIR)
+        try:
+            for path in (INBOX, OUTBOX, ACTIVE, STOP_FILE):
+                if os.path.exists(path):
+                    os.remove(path)
+        except Exception:
+            owner.release()
+            raise
+        return owner
+    finally:
+        sender.release()
 
 
 def _extract_error_line(source, exc, tb_text):
@@ -150,6 +219,8 @@ def _execute(req):
         try:
             sys.stdout = output
             sys.stderr = output
+            from abaqus import mdb, session
+            _bridge_namespace.update(mdb=mdb, session=session, bridge_stop=bridge_stop)
             source = req.get("code", "")
             code_obj = compile(source, "<codex-abaqus-bridge>", "exec")
             exec(code_obj, _bridge_namespace, _bridge_namespace)
@@ -160,7 +231,7 @@ def _execute(req):
             sys.stdout = old_stdout
             sys.stderr = old_stderr
 
-    _atomic_write(
+    atomic_write(
         OUTBOX,
         json.dumps(
             {
@@ -175,33 +246,42 @@ def _execute(req):
 
 def _refresh_viewports():
     try:
+        from abaqus import session
         for viewport_name in session.viewports.keys():
             session.viewports[viewport_name].forceRefresh()
     except Exception:
         pass
 
 
+def execute_claimed_request(request_id):
+    """Called in the CAE kernel for a particular claimed request."""
+    if not os.path.exists(ACTIVE):
+        return
+    request = _read_active_request()
+    if request["id"] != request_id:
+        return
+    try:
+        _execute(request)
+        _refresh_viewports()
+    finally:
+        os.remove(ACTIVE)
+
+
 def run_bridge():
-    _ensure_dir(BRIDGE_DIR)
-    for path in (INBOX, OUTBOX, STOP_FILE):
-        try:
-            if os.path.exists(path):
-                os.remove(path)
-        except Exception:
-            pass
-
-    print("Codex Abaqus bridge watching: %s" % INBOX)
-    print("Send commands with abaqus_bridge_send.py. Use --stop to stop.")
-
-    while not _bridge_stop and not os.path.exists(STOP_FILE):
-        req = _read_request()
-        if req is not None:
-            _execute(req)
-            _refresh_viewports()
-        time.sleep(POLL_SECONDS)
-
-    print("Codex Abaqus bridge stopped")
+    owner = start_bridge()
+    try:
+        print("Codex Abaqus bridge watching: %s" % INBOX)
+        print("Send commands with abaqus_bridge_send.py. Use --stop to stop.")
+        while not os.path.exists(STOP_FILE):
+            request = claim_request()
+            if request is not None:
+                execute_claimed_request(request["id"])
+            time.sleep(POLL_SECONDS)
+    finally:
+        owner.release()
+        print("Codex Abaqus bridge stopped")
 
 
-run_bridge()
+if __name__ == "__main__":
+    run_bridge()
 

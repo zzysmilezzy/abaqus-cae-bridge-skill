@@ -14,41 +14,40 @@ import sys
 import time
 import uuid
 
-
-DEFAULT_BRIDGE_DIR = r"E:\Abaqus-Codex job\.abaqus_cae_bridge"
-
-
-def atomic_write(path, text):
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "wb") as handle:
-        handle.write(text.encode("utf-8"))
-    if os.path.exists(path):
-        os.remove(path)
-    os.rename(tmp_path, path)
+from abaqus_cae_bridge import DEFAULT_BRIDGE_DIR, BridgeLock, atomic_write, bridge_is_running
 
 
 def send_code(code, bridge_dir, timeout):
     inbox = os.path.join(bridge_dir, "inbox.json")
     outbox = os.path.join(bridge_dir, "outbox.json")
+    active = os.path.join(bridge_dir, "active.json")
+    stop = os.path.join(bridge_dir, "stop.flag")
     request_id = str(uuid.uuid4())
-
-    if not os.path.isdir(bridge_dir):
-        os.makedirs(bridge_dir)
-    if os.path.exists(outbox):
-        os.remove(outbox)
-
-    atomic_write(inbox, json.dumps({"id": request_id, "code": code}))
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    sender = BridgeLock(bridge_dir, "sender")
+    if not sender.acquire():
+        raise RuntimeError("Another Codex sender is using %s" % bridge_dir)
+    try:
+        if os.path.exists(stop) or not bridge_is_running(bridge_dir):
+            raise RuntimeError("Bridge is stopped. In Abaqus use Plug-ins > Codex Bridge > Start.")
+        if os.path.exists(inbox) or os.path.exists(active):
+            raise RuntimeError("A request is still queued or running in %s" % bridge_dir)
         if os.path.exists(outbox):
-            with open(outbox, "rb") as handle:
-                result = json.loads(handle.read().decode("utf-8"))
-            if result.get("id") == request_id:
-                return result
-        time.sleep(0.1)
-
-    raise RuntimeError("Timed out waiting for Abaqus bridge in %s" % bridge_dir)
+            os.remove(outbox)
+        atomic_write(inbox, json.dumps({"id": request_id, "code": code}))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not os.path.exists(active) and os.path.exists(outbox):
+                with open(outbox, "rb") as handle:
+                    result = json.loads(handle.read().decode("utf-8"))
+                if result.get("id") == request_id:
+                    return result
+            if not bridge_is_running(bridge_dir) and not os.path.exists(outbox):
+                raise RuntimeError("Bridge stopped before responding to request %s" % request_id)
+            time.sleep(0.1)
+        raise RuntimeError("Timed out waiting for request %s in %s. It may still run." %
+                           (request_id, bridge_dir))
+    finally:
+        sender.release()
 
 
 def _json(value):
